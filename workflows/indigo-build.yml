@@ -1,0 +1,149 @@
+name: Indigo Recorder APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/indigo-build.yml']
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Zbuduj i sprawdź APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;34.0.0'
+          b="$sdk/build-tools/34.0.0"
+          android="$sdk/platforms/android-34/android.jar"
+          mkdir -p classes dex wynik
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="pl.indigo.recorder" android:versionCode="1" android:versionName="1.0">
+            <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+            <application android:label="Indigo Recorder" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Capture" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > Main.java <<'EOF'
+          package pl.indigo.recorder;
+          import android.Manifest;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.Typeface;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.*;
+          import android.view.Gravity;
+          import android.widget.*;
+          public class Main extends Activity {
+            Button tile; TextView status;
+            BroadcastReceiver changes=new BroadcastReceiver(){public void onReceive(Context c,Intent i){paint();}};
+            int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+            TextView label(String s,int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);return t;}
+            public void onCreate(Bundle b){super.onCreate(b);
+              int bg=0xff17151f;getWindow().setStatusBarColor(bg);getWindow().setNavigationBarColor(bg);
+              ScrollView sc=new ScrollView(this);sc.setBackgroundColor(bg);setContentView(sc);
+              LinearLayout box=new LinearLayout(this);box.setOrientation(1);box.setPadding(dp(24),dp(24),dp(24),dp(24));sc.addView(box);
+              box.addView(label("NAGRYWANIE EKRANU",14,0xffc0b5ff));
+              TextView title=label("Indigo\nRecorder",48,0xffffffff);title.setTypeface(Typeface.create("sans-serif-light",0));title.setPadding(0,dp(12),0,dp(22));box.addView(title);
+              tile=new Button(this);tile.setTextColor(0xffffffff);tile.setTextSize(24);tile.setAllCaps(false);tile.setGravity(Gravity.START|Gravity.BOTTOM);tile.setPadding(dp(16),0,0,dp(14));box.addView(tile,new LinearLayout.LayoutParams(-1,dp(104)));tile.setOnClickListener(v->tap());
+              status=label("",17,0xffffffff);status.setPadding(0,dp(18),0,dp(10));box.addView(status);box.addView(label("MP4 bez dźwięku\nMovies / Indigo Recorder",15,0xffc9c5d7));paint();
+            }
+            protected void onStart(){super.onStart();IntentFilter f=new IntentFilter(Capture.CHANGE);if(Build.VERSION.SDK_INT>=33)registerReceiver(changes,f,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(changes,f);paint();}
+            protected void onStop(){unregisterReceiver(changes);super.onStop();}
+            void paint(){tile.setEnabled(Capture.state!=1);tile.setText(Capture.state==2?"Zatrzymaj":Capture.state==1?"Uruchamianie…":"Nagrywaj");tile.setBackgroundColor(Capture.state==2?0xff9a3157:0xff493ba7);status.setText(Capture.message);}
+            void consent(){MediaProjectionManager m=(MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);startActivityForResult(m.createScreenCaptureIntent(),2);}
+            void tap(){if(Capture.state==2){startService(new Intent(this,Capture.class).setAction("stop"));return;}if(Capture.state!=0)return;
+              if(Build.VERSION.SDK_INT>=23&&Build.VERSION.SDK_INT<=28&&checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},1);else consent();}
+            public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==1){if(g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED)consent();else{Capture.message="Brak zgody na zapis pliku.";paint();}}}
+            protected void onActivityResult(int r,int c,Intent d){super.onActivityResult(r,c,d);if(r!=2)return;if(c!=RESULT_OK||d==null){Capture.message="Nagrywanie anulowane.";paint();return;}
+              Intent i=new Intent(this,Capture.class).setAction("start").putExtra("result",c).putExtra("data",d);
+              Capture.state=1;Capture.message="Przygotowywanie nagrania…";paint();
+              try{if(Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);moveTaskToBack(true);}catch(RuntimeException e){Capture.state=0;Capture.message="Nie udało się uruchomić usługi.";paint();}}
+          }
+          EOF
+          cat > Capture.java <<'EOF'
+          package pl.indigo.recorder;
+          import android.app.*;
+          import android.content.*;
+          import android.hardware.display.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.DisplayMetrics;
+          import java.io.*;
+          public class Capture extends Service {
+            static final String CHANGE="pl.indigo.recorder.CHANGE";
+            static int state=0;static String message="Gotowy do nagrywania";
+            MediaRecorder rec;MediaProjection mp;VirtualDisplay vd;ParcelFileDescriptor fd;Uri uri;File file;String name;boolean started,closing;
+            Handler handler=new Handler(Looper.getMainLooper());
+            MediaProjection.Callback cb=new MediaProjection.Callback(){public void onStop(){finish(null);}};
+            public IBinder onBind(Intent i){return null;}
+            void report(int s,String m){state=s;message=m;sendBroadcast(new Intent(CHANGE).setPackage(getPackageName()));}
+            public int onStartCommand(Intent i,int f,int id){
+              if(i==null||"stop".equals(i.getAction())){finish(null);return START_NOT_STICKY;}
+              if(mp!=null)return START_NOT_STICKY;
+              try{
+                NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+                if(Build.VERSION.SDK_INT>=26)nm.createNotificationChannel(new NotificationChannel("record","Nagrywanie ekranu",NotificationManager.IMPORTANCE_LOW));
+                int flags=PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT;
+                Notification.Builder n=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,"record"):new Notification.Builder(this);
+                n.setSmallIcon(android.R.drawable.presence_video_online).setContentTitle("Indigo Recorder").setContentText("Nagrywanie ekranu").setOngoing(true)
+                  .setContentIntent(PendingIntent.getActivity(this,1,new Intent(this,Main.class),flags))
+                  .addAction(android.R.drawable.ic_menu_close_clear_cancel,"Zatrzymaj",PendingIntent.getService(this,2,new Intent(this,Capture.class).setAction("stop"),flags));
+                if(Build.VERSION.SDK_INT>=29)startForeground(7,n.build(),android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);else startForeground(7,n.build());
+                MediaProjectionManager m=(MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);
+                mp=m.getMediaProjection(i.getIntExtra("result",0),(Intent)i.getParcelableExtra("data"));if(mp==null)throw new IOException("Brak zgody");mp.registerCallback(cb,handler);
+                DisplayMetrics dm=new DisplayMetrics();((DisplayManager)getSystemService(DISPLAY_SERVICE)).getDisplay(0).getRealMetrics(dm);
+                double s=Math.min(1,Math.min(1280.0/Math.max(dm.widthPixels,dm.heightPixels),720.0/Math.min(dm.widthPixels,dm.heightPixels)));
+                int w=Math.max(16,(int)(dm.widthPixels*s/16)*16),h=Math.max(16,(int)(dm.heightPixels*s/16)*16);
+                name="Indigo_"+System.currentTimeMillis()+".mp4";
+                rec=new MediaRecorder();rec.setVideoSource(MediaRecorder.VideoSource.SURFACE);rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264);rec.setVideoSize(w,h);rec.setVideoFrameRate(24);rec.setVideoEncodingBitRate(2500000);
+                if(Build.VERSION.SDK_INT>=29){ContentValues v=new ContentValues();v.put(MediaStore.Video.Media.DISPLAY_NAME,name);v.put(MediaStore.Video.Media.MIME_TYPE,"video/mp4");v.put(MediaStore.Video.Media.RELATIVE_PATH,"Movies/Indigo Recorder");v.put(MediaStore.Video.Media.IS_PENDING,1);
+                  uri=getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,v);if(uri==null)throw new IOException("Brak pliku");fd=getContentResolver().openFileDescriptor(uri,"rw");if(fd==null)throw new IOException("Brak zapisu");rec.setOutputFile(fd.getFileDescriptor());}
+                else{File dir=new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),"Indigo Recorder");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Brak folderu");file=new File(dir,name);rec.setOutputFile(file.getAbsolutePath());}
+                rec.setOnErrorListener((r,what,extra)->finish("Błąd nagrywania."));rec.prepare();
+                vd=mp.createVirtualDisplay("Indigo Recorder",w,h,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,rec.getSurface(),null,handler);if(vd==null)throw new IOException("Brak ekranu");
+                rec.start();started=true;report(2,"Nagrywanie trwa");
+              }catch(Exception e){android.util.Log.e("IndigoRecorder","Start",e);finish("Nie udało się rozpocząć nagrywania.");}
+              return START_NOT_STICKY;
+            }
+            void finish(String error){if(closing)return;closing=true;boolean ok=false;
+              if(started){try{rec.stop();ok=true;}catch(RuntimeException ignored){}}started=false;
+              if(vd!=null){vd.release();vd=null;}if(rec!=null){rec.release();rec=null;}
+              if(mp!=null){mp.unregisterCallback(cb);mp.stop();mp=null;}if(fd!=null){try{fd.close();}catch(IOException ignored){}fd=null;}
+              if(uri!=null){if(ok){try{ContentValues v=new ContentValues();v.put(MediaStore.Video.Media.IS_PENDING,0);ok=getContentResolver().update(uri,v,null,null)>0;}catch(RuntimeException e){ok=false;}}
+                if(!ok){try{getContentResolver().delete(uri,null,null);}catch(RuntimeException ignored){}}uri=null;}
+              if(file!=null){if(ok&&file.length()>0)MediaScannerConnection.scanFile(this,new String[]{file.getAbsolutePath()},new String[]{"video/mp4"},null);else{ok=false;file.delete();}file=null;}
+              report(0,ok?"Zapisano: "+name:error==null?"Nie zapisano nagrania.":error);stopForeground(true);stopSelf();
+            }
+            public void onDestroy(){if(!closing)finish(null);super.onDestroy();}
+          }
+          EOF
+          "$b/aapt2" link -I "$android" --manifest AndroidManifest.xml -o raw.apk
+          javac -encoding UTF-8 --release 8 -cp "$android" -d classes Main.java Capture.java
+          "$b/d8" --release --min-api 21 --lib "$android" --output dex $(find classes -name '*.class')
+          zip -j raw.apk dex/classes.dex
+          "$b/zipalign" -f 4 raw.apk aligned.apk
+          password=$(openssl rand -hex 20)
+          keytool -genkeypair -keystore indigo.p12 -storetype PKCS12 -storepass "$password" -alias indigo -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Indigo Recorder'
+          "$b/apksigner" sign --ks indigo.p12 --ks-pass "pass:$password" --out 'wynik/Indigo Recorder.apk' aligned.apk
+          "$b/apksigner" verify --verbose 'wynik/Indigo Recorder.apk'
+          "$b/aapt2" dump badging 'wynik/Indigo Recorder.apk'
+      - name: Udostępnij APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Indigo Recorder
+          path: wynik/*.apk
+          if-no-files-found: error
